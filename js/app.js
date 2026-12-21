@@ -1,5 +1,5 @@
 /* global L */
-import { Elm327 } from './obd.js';
+import { Elm327, errText } from './obd.js';
 import { ObdSource, SimSource } from './telemetry.js';
 import { Store, cellTotals, mpgOf, DIR_NAMES } from './store.js';
 import { CellLayer, mpgColor, legendGradient } from './maplayer.js';
@@ -233,8 +233,9 @@ async function connectObd() {
     requestWakeLock();
     showRunning(true);
   } catch (e) {
-    log('Connect failed: ' + e.message);
-    toast('Connect failed: ' + e.message, 5000);
+    const msg = errText(e);
+    log('Connect failed: ' + msg);
+    toast('Connect failed: ' + msg + ' (see ⚙ → Diagnostics log)', 8000);
     setPill('pill-obd', 'bad');
     elm?.disconnect();
     elm = null;
@@ -350,6 +351,7 @@ $('btn-clear').onclick = async () => {
   } catch (e) { log('Storage error: ' + e.message); toast('Storage unavailable: ' + e.message, 6000); }
   cellLayer.addTo(map);
   applyLegend();
+  log('Browser: ' + navigator.userAgent);
   if (!Elm327.available()) log('Web Bluetooth not available here (use Bluefy on iPhone). Simulator still works.');
   startGps(); // show position on the map right away
 })();

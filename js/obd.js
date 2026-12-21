@@ -3,12 +3,22 @@
 
 // Known GATT services used by BLE ELM327 adapters. Veepeak uses FFF0 (notify FFF1, write FFF2);
 // many clones use FFE0 (FFE1 for both). Characteristics are discovered by their properties.
+const full = n => `0000${n.toString(16).padStart(4, '0')}-0000-1000-8000-00805f9b34fb`;
 const SERVICES = [
-  0xfff0,
-  0xffe0,
-  0x18f0,
+  full(0xfff0),
+  full(0xffe0),
+  full(0x18f0),
   'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
 ];
+
+// Some browsers (Bluefy included) reject with plain strings or objects without .message.
+export function errText(e) {
+  if (e == null) return String(e);
+  if (typeof e === 'string') return e;
+  const parts = [e.name, e.message, e.code != null ? `code ${e.code}` : null].filter(Boolean);
+  if (parts.length) return parts.join(': ');
+  try { return JSON.stringify(e); } catch { return String(e); }
+}
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -31,34 +41,61 @@ export class Elm327 {
     return !!(navigator.bluetooth && navigator.bluetooth.requestDevice);
   }
 
+  // Run one connection step, logging it and labelling any failure with the step name.
+  async _step(name, fn) {
+    this.log(`→ ${name}`);
+    try { return await fn(); } catch (e) {
+      const err = new Error(`${name} failed (${errText(e)})`);
+      err.cause = e;
+      throw err;
+    }
+  }
+
   async connect() {
-    this.device = await navigator.bluetooth.requestDevice({
+    this.device = await this._step('Choose Bluetooth device', () => navigator.bluetooth.requestDevice({
       acceptAllDevices: true,
       optionalServices: SERVICES,
-    });
+    }));
+    this.log(`Selected: ${this.device.name || '(no name)'} id=${this.device.id}`);
     this.device.addEventListener('gattserverdisconnected', () => {
       this.log('Adapter disconnected');
       if (this.pending) { this.pending.reject(new Error('disconnected')); this.pending = null; }
       this.onDisconnect();
     });
-    this.log(`Connecting to ${this.device.name || 'adapter'}…`);
-    const server = await this.device.gatt.connect();
+    const server = await this._step('Open GATT connection', () => this.device.gatt.connect());
 
-    let svc = null;
-    for (const uuid of SERVICES) {
-      try { svc = await server.getPrimaryService(uuid); break; } catch { /* try next */ }
-    }
-    if (!svc) throw new Error('No ELM327 serial service found on this device');
+    // Find a service with a notify characteristic and a write characteristic.
+    const pick = async svc => {
+      const chars = await svc.getCharacteristics();
+      this.log(`  service ${svc.uuid}: ` + chars.map(c => {
+        const p = c.properties || {};
+        return `${c.uuid.slice(4, 8)}[${['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'].filter(k => p[k]).join(',')}]`;
+      }).join(' '));
+      const rx = chars.find(c => c.properties?.notify || c.properties?.indicate);
+      const tx = chars.find(c => c.properties?.writeWithoutResponse || c.properties?.write);
+      return rx && tx ? { rx, tx } : null;
+    };
+    let found = null;
+    await this._step('Find serial service', async () => {
+      for (const uuid of SERVICES) {
+        let svc;
+        try { svc = await server.getPrimaryService(uuid); } catch { continue; }
+        found = await pick(svc);
+        if (found) return;
+      }
+      // Fall back to listing every service the browser lets us see.
+      let all = [];
+      try { all = await server.getPrimaryServices(); } catch (e) { this.log(`  getPrimaryServices: ${errText(e)}`); }
+      this.log(`  services visible: ${all.map(x => x.uuid).join(', ') || 'none'}`);
+      for (const svc of all) { found = await pick(svc); if (found) return; }
+      throw new Error('no service with notify + write characteristics');
+    });
+    this.rx = found.rx; this.tx = found.tx;
+    this.log(`Using notify ${this.rx.uuid.slice(4, 8)}, write ${this.tx.uuid.slice(4, 8)}`);
 
-    const chars = await svc.getCharacteristics();
-    this.rx = chars.find(c => c.properties.notify || c.properties.indicate);
-    this.tx = chars.find(c => c.properties.writeWithoutResponse || c.properties.write);
-    if (!this.rx || !this.tx) throw new Error('Adapter characteristics not found');
-
-    await this.rx.startNotifications();
+    await this._step('Enable notifications', () => this.rx.startNotifications());
     this.rx.addEventListener('characteristicvaluechanged', e => this._onData(e.target.value));
-    this.log('BLE link up, initializing ELM327…');
-    await this._init();
+    await this._step('Initialize ELM327', () => this._init());
   }
 
   disconnect() {
