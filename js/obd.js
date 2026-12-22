@@ -71,9 +71,18 @@ export class Elm327 {
         const p = c.properties || {};
         return `${c.uuid.slice(4, 8)}[${['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'].filter(k => p[k]).join(',')}]`;
       }).join(' '));
-      const rx = chars.find(c => c.properties?.notify || c.properties?.indicate);
-      const tx = chars.find(c => c.properties?.writeWithoutResponse || c.properties?.write);
-      return rx && tx ? { rx, tx } : null;
+      // Rank candidates: known ELM327 serial UUIDs first; 0x29xx UUIDs are GATT *descriptor* IDs
+      // that some adapters (e.g. Veepeak) wrongly also expose as characteristics, so try them last.
+      const short = c => c.uuid.slice(4, 8).toLowerCase();
+      const rank = (c, preferred) => {
+        const i = preferred.indexOf(short(c));
+        return i >= 0 ? i : short(c).startsWith('29') ? 100 : 50;
+      };
+      const rxs = chars.filter(c => c.properties?.notify || c.properties?.indicate)
+        .sort((a, b) => rank(a, ['fff1', 'ffe1']) - rank(b, ['fff1', 'ffe1']));
+      const txs = chars.filter(c => c.properties?.writeWithoutResponse || c.properties?.write)
+        .sort((a, b) => rank(a, ['fff2', 'ffe1']) - rank(b, ['fff2', 'ffe1']));
+      return rxs.length && txs.length ? { rxs, tx: txs[0] } : null;
     };
     let found = null;
     await this._step('Find serial service', async () => {
@@ -90,10 +99,22 @@ export class Elm327 {
       for (const svc of all) { found = await pick(svc); if (found) return; }
       throw new Error('no service with notify + write characteristics');
     });
-    this.rx = found.rx; this.tx = found.tx;
-    this.log(`Using notify ${this.rx.uuid.slice(4, 8)}, write ${this.tx.uuid.slice(4, 8)}`);
-
-    await this._step('Enable notifications', () => this.rx.startNotifications());
+    this.tx = found.tx;
+    await this._step('Enable notifications', async () => {
+      let lastErr;
+      for (const c of found.rxs) {
+        try {
+          await c.startNotifications();
+          this.rx = c;
+          this.log(`Using notify ${c.uuid.slice(4, 8)}, write ${this.tx.uuid.slice(4, 8)}`);
+          return;
+        } catch (e) {
+          lastErr = e;
+          this.log(`  notify on ${c.uuid.slice(4, 8)} failed: ${errText(e)}`);
+        }
+      }
+      throw lastErr;
+    });
     this.rx.addEventListener('characteristicvaluechanged', e => this._onData(e.target.value));
     await this._step('Initialize ELM327', () => this._init());
   }
