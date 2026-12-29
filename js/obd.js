@@ -41,28 +41,76 @@ export class Elm327 {
     return !!(navigator.bluetooth && navigator.bluetooth.requestDevice);
   }
 
-  // Run one connection step, logging it and labelling any failure with the step name.
-  async _step(name, fn) {
+  // Run one connection step with a timeout. It also fails at once if the adapter drops or the
+  // user cancels, so a stalled Bluetooth call can never leave the app stuck "connecting".
+  async _step(name, fn, timeoutMs = 10000) {
     this.log(`→ ${name}`);
-    try { return await fn(); } catch (e) {
+    let timer;
+    const guards = [new Promise((_, rej) => {
+      if (timeoutMs) timer = setTimeout(() => rej(new Error(`no response after ${timeoutMs / 1000} s`)), timeoutMs);
+    })];
+    if (this._abort) guards.push(this._abort);
+    try { return await Promise.race([fn(), ...guards]); } catch (e) {
       const err = new Error(`${name} failed (${errText(e)})`);
       err.cause = e;
       throw err;
-    }
+    } finally { clearTimeout(timer); }
   }
 
-  async connect() {
+  _newAbort() {
+    this._abort = new Promise((_, rej) => { this._abortReject = rej; });
+    this._abort.catch(() => {});
+  }
+
+  // Stop a connection attempt in progress.
+  cancel() {
+    this.cancelled = true;
+    this._abortReject?.(new Error('cancelled'));
+    this.disconnect();
+  }
+
+  async connect(attempts = 3) {
+    this.cancelled = false;
+    this.ready = false;
+    this._abort = null;
     this.device = await this._step('Choose Bluetooth device', () => navigator.bluetooth.requestDevice({
       acceptAllDevices: true,
       optionalServices: SERVICES,
-    }));
+    }), 0);
     this.log(`Selected: ${this.device.name || '(no name)'} id=${this.device.id}`);
     this.device.addEventListener('gattserverdisconnected', () => {
       this.log('Adapter disconnected');
       if (this.pending) { this.pending.reject(new Error('disconnected')); this.pending = null; }
-      this.onDisconnect();
+      if (this.ready) { this.ready = false; this.onDisconnect(); }
+      else this._abortReject?.(new Error('adapter disconnected'));
     });
-    const server = await this._step('Open GATT connection', () => this.device.gatt.connect());
+
+    // Android's Bluetooth stack sometimes stalls on a GATT call (seen: subscribing to FFF1 hung for
+    // 44 minutes). Drop the link and try again with the same device; no need to re-pick it.
+    let lastErr;
+    for (let i = 1; i <= attempts; i++) {
+      if (this.cancelled) break;
+      if (i > 1) this.log(`Retrying (attempt ${i} of ${attempts})…`);
+      this._newAbort();
+      try {
+        await this._open();
+        this.ready = true;
+        return;
+      } catch (e) {
+        lastErr = e;
+        this.log(`Attempt ${i} failed: ${errText(e)}`);
+        this.disconnect();
+        if (this.cancelled) break;
+        await sleep(1500 * i);
+      }
+    }
+    throw this.cancelled ? new Error('Connection cancelled') : lastErr;
+  }
+
+  async _open() {
+    if (this.device.gatt.connected) { this.device.gatt.disconnect(); await sleep(500); }
+    const server = await this._step('Open GATT connection', () => this.device.gatt.connect(), 15000);
+    await sleep(600); // let Android finish its post-connect parameter negotiation
 
     // Find a service with a notify characteristic and a write characteristic.
     const pick = async svc => {
@@ -100,6 +148,8 @@ export class Elm327 {
       throw new Error('no service with notify + write characteristics');
     });
     this.tx = found.tx;
+    // Only the best-ranked notify characteristic gets a timed attempt. If it stalls, the whole link
+    // is suspect, so the step fails and connect() reconnects rather than poking the bogus 0x2902.
     await this._step('Enable notifications', async () => {
       let lastErr;
       for (const c of found.rxs) {
@@ -111,16 +161,24 @@ export class Elm327 {
         } catch (e) {
           lastErr = e;
           this.log(`  notify on ${c.uuid.slice(4, 8)} failed: ${errText(e)}`);
+          if (!this.device.gatt.connected) break;
         }
       }
       throw lastErr;
-    });
-    this.rx.addEventListener('characteristicvaluechanged', e => this._onData(e.target.value));
-    await this._step('Initialize ELM327', () => this._init());
+    }, 8000);
+    if (!this._listening) {
+      this._listening = new Set();
+    }
+    if (!this._listening.has(this.rx)) {
+      this._listening.add(this.rx);
+      this.rx.addEventListener('characteristicvaluechanged', e => this._onData(e.target.value));
+    }
+    this.buf = '';
+    await this._step('Initialize ELM327', () => this._init(), 30000);
   }
 
   disconnect() {
-    try { this.device?.gatt?.disconnect(); } catch { /* ignore */ }
+    try { if (this.device?.gatt?.connected) this.device.gatt.disconnect(); } catch { /* ignore */ }
   }
 
   get connected() { return !!this.device?.gatt?.connected; }
@@ -168,6 +226,8 @@ export class Elm327 {
   }
 
   async _init() {
+    this.supported = new Set();
+    this.useCountSuffix = true;
     try { await this.send('ATZ', 4000); } catch { /* some clones are slow to answer ATZ */ }
     await sleep(500);
     for (const c of ['ATE0', 'ATL0', 'ATS0', 'ATH0', 'ATAT1', 'ATSP0']) {

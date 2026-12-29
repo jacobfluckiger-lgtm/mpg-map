@@ -210,21 +210,32 @@ async function requestWakeLock() {
 }
 
 // ---- connect / stop ---------------------------------------------------------------
+let connecting = false;
+function setConnecting(on) {
+  connecting = on;
+  const b = $('btn-connect');
+  b.textContent = on ? 'Connecting… tap to cancel' : 'Connect OBD';
+  b.classList.toggle('primary', !on);
+}
+
 async function connectObd() {
+  if (connecting) { log('Cancel requested'); elm?.cancel(); return; }
   if (!Elm327.available()) {
     toast('Bluetooth is not available in this browser. On iPhone, open this page in the Bluefy app.', 6000);
     log('navigator.bluetooth missing');
     return;
   }
-  $('btn-connect').disabled = true;
+  setConnecting(true);
   setPill('pill-obd', 'warn');
   startGps();
+  const e = new Elm327(log);
+  elm = e;
+  e.onDisconnect = () => { setPill('pill-obd', 'bad'); toast('OBD adapter disconnected'); stopAll(); };
   try {
-    elm = new Elm327(log);
-    elm.onDisconnect = () => { setPill('pill-obd', 'bad'); toast('OBD adapter disconnected'); stopAll(); };
-    await elm.connect();
+    await e.connect();
+    if (elm !== e) throw new Error('Connection cancelled');
     setPill('pill-obd', 'ok');
-    source = new ObdSource(elm, log);
+    source = new ObdSource(e, log);
     source.useLambda = settings.useLambda;
     source.onSample = onSample;
     newTrip('obd');
@@ -232,15 +243,18 @@ async function connectObd() {
     if (source.mode === 'none') toast('This vehicle does not report MAF or fuel rate; MPG unavailable.', 8000);
     requestWakeLock();
     showRunning(true);
-  } catch (e) {
-    const msg = errText(e);
+  } catch (err) {
+    const msg = errText(err);
     log('Connect failed: ' + msg);
-    toast('Connect failed: ' + msg + ' (see ⚙ → Diagnostics log)', 8000);
-    setPill('pill-obd', 'bad');
-    elm?.disconnect();
-    elm = null;
+    const hint = /chooser|cancel/i.test(msg) ? '' :
+      ' Try: unplug the adapter for 10 s, or turn phone Bluetooth off and on.';
+    toast('Connect failed: ' + msg + '.' + hint, 9000);
+    setPill('pill-obd', /chooser|cancel/i.test(msg) ? '' : 'bad');
+    e.onDisconnect = () => {};
+    e.disconnect();
+    if (elm === e) elm = null;
   } finally {
-    $('btn-connect').disabled = false;
+    setConnecting(false);
   }
 }
 

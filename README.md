@@ -81,4 +81,9 @@ Deleting Bluefy or clearing its website data erases the map.
   iOS Settings. Forget it there and try again.
 - *Engine pill says "no fuel data"*: the truck didn't answer the MAF/fuel-rate PID. Check the log for the
   "Supported PIDs" line and the "Fuel method" line.
+- *Stuck on "Connecting…" / OBD pill stays yellow*: Android's Bluetooth stack sometimes stalls on a
+  connection step. The app now gives up on a stalled step after a few seconds and retries automatically
+  (up to 3 times). You can also tap the button again to cancel. If every retry fails, unplug the
+  adapter for ~10 s (or toggle phone Bluetooth off/on) to reset it. Also make sure no other phone
+  (e.g. Bluefy on the iPhone) is still connected to it, since the adapter accepts only one connection.
 - *Dots are sparse or missing*: GPS accuracy is worse than 35 m or the fix is stale. Check the GPS pill color.
